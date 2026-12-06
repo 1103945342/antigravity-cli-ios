@@ -14,5 +14,5 @@ This workspace packages the official Antigravity CLI macOS arm64 release for jai
 - Starting with package `1.5.25-3`, `luros/patch_executable_path.py` adjusts the pinned Go startup code before signing. When its Apple-vector executable path is empty, it obtains the path from `_NSGetExecutablePath` instead. The archive digest and original instruction bytes guard the version-specific patch.
 - Starting with package `1.5.25-4`, `/usr/bin/agy` is a native launcher. It resolves its installed bin directory on each launch, prepends that directory to the CLI process's `PATH`, and execs the patched CLI from `../libexec/antigravity/agy`. No shell profile or global `PATH` changes are needed.
 - Device checks: `agy --version` for startup; in a newly started iGhostVT session, type just `agy` and ask it to execute `echo ok` and `pwd` to verify the command runner. An older process must be exited before testing an upgrade.
-- Non-interactive use follows the `antigravity-cli` skill: `agy --print='prompt'`, model slug carries the thinking effort.
+- Non-interactive use follows the `antigravity-cli` skill: `agy --print='prompt'`, no `--model`, the CLI's own model setting decides.
 - The package identifier is currently `local.luros.antigravity.cli`, as chosen for the first install. Do not change it after installation without agreeing a package migration.
