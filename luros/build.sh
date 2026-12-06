@@ -1,0 +1,89 @@
+#!/bin/sh
+set -eu
+: "${LUROS_PACKAGE_DIR:?run this through luros_project_build}"
+: "${LUROS_PROJECT_ROOT:?}" "${LUROS_BOOTSTRAP:?}" "${LUROS_ARCHITECTURE:?}"
+: "${LUROS_BUILD_ID:?}" "${TMPDIR:?}"
+: "${LUROS_PREFIX?}"
+
+version=1.5.25
+sha256=e9ed99d5c5fda4dd3e426382e1b4d89965f52bfedea5883f9539225cb3f408c7
+url=https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.25/agy_cli_mac_arm64.tar.gz
+stage="$(mktemp -d "${TMPDIR:?}agy-package.XXXXXX")"
+work="$(mktemp -d "${TMPDIR:?}agy-work.XXXXXX")"
+trap 'rm -rf -- "${stage:?}" "${work:?}"' EXIT
+
+archive="${work:?}/agy_cli_mac_arm64.tar.gz"
+curl -fL --retry 2 "$url" -o "$archive"
+actual="$(sha256sum "$archive" | cut -d' ' -f1)"
+[ "$actual" = "$sha256" ] || { echo "SHA-256 mismatch: $actual" >&2; exit 1; }
+tar -xzf "$archive" -C "$work" antigravity
+binary="${work:?}/antigravity"
+
+python3 - "$binary" <<'PY'
+import struct, sys
+p = sys.argv[1]
+replacements = {
+    b'/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation': b'/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation',
+    b'/System/Library/Frameworks/Security.framework/Versions/A/Security': b'/System/Library/Frameworks/Security.framework/Security',
+    b'/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation': b'/System/Library/Frameworks/AVFoundation.framework/AVFoundation',
+    b'/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation': b'/System/Library/Frameworks/Foundation.framework/Foundation',
+    b'/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox': b'/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox',
+    b'/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio': b'/System/Library/Frameworks/CoreAudio.framework/CoreAudio',
+    b'/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit': b'/System/Library/Frameworks/IOKit.framework/IOKit',
+    b'/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices': b'/System/Library/Frameworks/CoreServices.framework/CoreServices',
+}
+dylib_commands = {0x0c, 0x18, 0x1f, 0x20, 0x23, 0x80000018, 0x8000001f, 0x80000023}
+with open(p, 'r+b') as f:
+    hdr = f.read(32)
+    magic, cpu = struct.unpack_from('<Ii', hdr)
+    if magic != 0xfeedfacf or cpu != 0x0100000c:
+        raise SystemExit('expected a thin arm64 Mach-O')
+    ncmds = struct.unpack_from('<I', hdr, 16)[0]
+    off = 32
+    found_platform = False
+    for _ in range(ncmds):
+        f.seek(off)
+        raw = f.read(8)
+        cmd, size = struct.unpack('<II', raw)
+        if size < 8:
+            raise SystemExit('invalid Mach-O load command')
+        if cmd == 0x32:
+            f.seek(off + 8)
+            f.write(struct.pack('<I', 2))
+            found_platform = True
+        elif cmd in dylib_commands:
+            f.seek(off + 8)
+            name_offset = struct.unpack('<I', f.read(4))[0]
+            if name_offset < size:
+                f.seek(off + name_offset)
+                raw_name = f.read(size - name_offset)
+                old = raw_name.split(b'\0', 1)[0]
+                new = replacements.get(old)
+                if new is not None:
+                    if len(new) >= len(old):
+                        raise SystemExit('replacement install name does not fit')
+                    f.seek(off + name_offset)
+                    f.write(new + b'\0' * (size - name_offset - len(new)))
+        off += size
+    if not found_platform:
+        raise SystemExit('LC_BUILD_VERSION not found')
+    f.flush()
+PY
+
+python3 luros/patch_executable_path.py "$binary"
+ldid -S"$LUROS_PROJECT_ROOT/Packaging/Tool.entitlements" "$binary"
+"$binary" --version
+mkdir -p "${stage:?}${LUROS_PREFIX}/usr/bin" "${stage:?}/DEBIAN"
+cp "$binary" "${stage:?}${LUROS_PREFIX}/usr/bin/agy"
+chmod 0755 "${stage:?}${LUROS_PREFIX}/usr/bin/agy"
+cat > "${stage:?}/DEBIAN/control" <<EOF
+Package: local.luros.antigravity.cli
+Name: Antigravity CLI (iOS)
+Version: ${version}-3
+Architecture: ${LUROS_ARCHITECTURE}
+Section: Development
+Priority: optional
+Maintainer: Luros User
+Description: Antigravity CLI adapted to run on jailbroken iOS.
+EOF
+dpkg-deb -b --root-owner-group "$stage" "${LUROS_PACKAGE_DIR:?}/"

@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "projectID": "1ed5cdf1-bc23-4238-b65e-b1ae20da045b",
+  "kind": "workspace",
+  "buildSystem": "external",
+  "displayName": "反重力",
+  "autoName": false,
+  "external": {
+    "script": "luros/build.sh",
+    "interpreter": "sh",
+    "arguments": []
+  }
+}
