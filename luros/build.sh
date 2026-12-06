@@ -72,14 +72,22 @@ PY
 
 python3 luros/patch_executable_path.py "$binary"
 ldid -S"$LUROS_PROJECT_ROOT/Packaging/Tool.entitlements" "$binary"
-"$binary" --version
-mkdir -p "${stage:?}${LUROS_PREFIX}/usr/bin" "${stage:?}/DEBIAN"
-cp "$binary" "${stage:?}${LUROS_PREFIX}/usr/bin/agy"
-chmod 0755 "${stage:?}${LUROS_PREFIX}/usr/bin/agy"
+usr="${stage:?}${LUROS_PREFIX}/usr"
+mkdir -p "${usr:?}/bin" "${usr:?}/libexec/antigravity" "${stage:?}/DEBIAN"
+cp "${binary:?}" "${usr:?}/libexec/antigravity/agy"
+chmod 0755 "${usr:?}/libexec/antigravity/agy"
+launcher="${usr:?}/bin/agy"
+case "$LUROS_BOOTSTRAP" in
+    roothide) clang -arch arm64e -Wall -Wextra -Werror -Os luros/agy_launcher.c -o "$launcher" ;;
+    rootless) clang -arch arm64 -arch arm64e -Wall -Wextra -Werror -Os luros/agy_launcher.c -o "$launcher" ;;
+    *) echo "unsupported bootstrap: $LUROS_BOOTSTRAP" >&2; exit 1 ;;
+esac
+ldid -S"$LUROS_PROJECT_ROOT/Packaging/Tool.entitlements" "$launcher"
+PATH=/usr/bin:/bin "$launcher" --version
 cat > "${stage:?}/DEBIAN/control" <<EOF
 Package: local.luros.antigravity.cli
 Name: Antigravity CLI (iOS)
-Version: ${version}-3
+Version: ${version}-4
 Architecture: ${LUROS_ARCHITECTURE}
 Section: Development
 Priority: optional
