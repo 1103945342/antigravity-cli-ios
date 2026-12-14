@@ -1,0 +1,193 @@
+name: Build and release iOS packages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - bootstrap: roothide
+            architecture: iphoneos-arm64e
+            prefix: ''
+            launcher_archs: arm64e
+          - bootstrap: rootless
+            architecture: iphoneos-arm64
+            prefix: /var/jb
+            launcher_archs: arm64 arm64e
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check Apple Silicon macOS runner
+        run: |
+          set -euo pipefail
+          echo "Host: $(uname -s) $(uname -m)"
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+
+      - name: Install ldid and dpkg-deb
+        run: |
+          set -euo pipefail
+          brew install ldid dpkg
+          export PATH="/opt/homebrew/bin:$PATH"
+          command -v ldid
+          command -v dpkg-deb
+          sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
+          test -d "$sdk"
+          echo "SDKROOT=$sdk" >> "$GITHUB_ENV"
+
+      - name: Build deb
+        env:
+          LUROS_PROJECT_ROOT: ${{ github.workspace }}
+          LUROS_PACKAGE_DIR: ${{ github.workspace }}/dist/${{ matrix.bootstrap }}
+          LUROS_BOOTSTRAP: ${{ matrix.bootstrap }}
+          LUROS_ARCHITECTURE: ${{ matrix.architecture }}
+          LUROS_BUILD_ID: ci-${{ github.run_id }}-${{ matrix.bootstrap }}
+          LUROS_PREFIX: ${{ matrix.prefix }}
+          AGY_PACKAGE_REVISION: 4.${{ github.run_number }}
+          AGY_SKIP_NATIVE_VERSION_CHECK: '1'
+          TMPDIR: ${{ runner.temp }}/
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:$PATH"
+          mkdir -p "$LUROS_PACKAGE_DIR"
+          sh luros/build.sh
+          test "$(find "$LUROS_PACKAGE_DIR" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')" = 1
+
+      - name: Verify package layout, architectures and entitlements
+        env:
+          LUROS_PACKAGE_DIR: ${{ github.workspace }}/dist/${{ matrix.bootstrap }}
+          EXPECTED_ARCH: ${{ matrix.architecture }}
+          PREFIX: ${{ matrix.prefix }}
+          LAUNCHER_ARCHS: ${{ matrix.launcher_archs }}
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:$PATH"
+          deb="$(find "$LUROS_PACKAGE_DIR" -maxdepth 1 -name '*.deb' -print -quit)"
+          test -n "$deb"
+          test "$(dpkg-deb -f "$deb" Package)" = local.luros.antigravity.cli
+          test "$(dpkg-deb -f "$deb" Architecture)" = "$EXPECTED_ARCH"
+          version="$(dpkg-deb -f "$deb" Version)"
+          case "$version" in
+            1.5.25-4.*) ;;
+            *) echo "::error title=Unexpected package version::${version}"; exit 1 ;;
+          esac
+          root="$(mktemp -d)"
+          dpkg-deb -x "$deb" "$root"
+          launcher="$root$PREFIX/usr/bin/agy"
+          cli="$root$PREFIX/usr/libexec/antigravity/agy"
+          test -x "$launcher"
+          test -x "$cli"
+          got="$(lipo -archs "$launcher" | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')"
+          want="$(printf '%s\n' $LAUNCHER_ARCHS | sort | tr '\n' ' ' | sed 's/ $//')"
+          test "$got" = "$want"
+          test "$(lipo -archs "$cli")" = arm64
+          python3 - "$launcher" "$cli" <<'PY'
+import struct, sys
+for path in sys.argv[1:]:
+    with open(path, 'rb') as f:
+        data = f.read()
+    magic = struct.unpack_from('>I', data, 0)[0]
+    if magic == 0xcafebabe:
+        count = struct.unpack_from('>I', data, 4)[0]
+        offsets = [struct.unpack_from('>IIIII', data, 8 + i * 20)[2] for i in range(count)]
+    else:
+        offsets = [0]
+    for off in offsets:
+        if struct.unpack_from('<I', data, off)[0] != 0xfeedfacf:
+            raise SystemExit('not a 64-bit Mach-O: ' + path)
+        ncmds = struct.unpack_from('<I', data, off + 16)[0]
+        cur = off + 32
+        platform = None
+        for _ in range(ncmds):
+            cmd, size = struct.unpack_from('<II', data, cur)
+            if cmd == 0x32:
+                platform = struct.unpack_from('<I', data, cur + 8)[0]
+            cur += size
+        if platform != 2:
+            raise SystemExit(f'{path}: expected iOS platform, got {platform}')
+print('Mach-O iOS platforms verified')
+PY
+          for binary in "$launcher" "$cli"; do
+            ldid -e "$binary" | grep -q 'platform-application'
+            ldid -e "$binary" | grep -q 'no-sandbox'
+          done
+          echo "$version $EXPECTED_ARCH packages verified" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.bootstrap }}
+          path: ${{ github.workspace }}/dist/${{ matrix.bootstrap }}/*.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download debs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: deb-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create checksums
+        run: |
+          set -euo pipefail
+          test "$(find dist -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')" = 2
+          cd dist
+          sha256sum *.deb > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          roothide="$(find dist -maxdepth 1 -name '*iphoneos-arm64e.deb' -print -quit)"
+          rootless="$(find dist -maxdepth 1 -name '*iphoneos-arm64.deb' -print -quit)"
+          test -n "$roothide"
+          test -n "$rootless"
+          version="$(dpkg-deb -f "$roothide" Version)"
+          tag="v$version"
+          {
+            echo "## Antigravity CLI for iOS $version"
+            echo
+            echo "Automatically built from \`$GITHUB_SHA\` by GitHub Actions."
+            echo
+            echo "- roothide: \`$(basename "$roothide")\`"
+            echo "- rootless: \`$(basename "$rootless")\`"
+            echo
+            echo "Install the package matching your bootstrap. After installation, run \`agy\` directly in the terminal."
+            echo "SHA-256 checksums are in \`SHA256SUMS\`."
+          } > release-notes.md
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.deb dist/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --notes-file release-notes.md
+          else
+            gh release create "$tag" dist/*.deb dist/SHA256SUMS \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "$tag" \
+              --notes-file release-notes.md
+          fi
+          echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag"

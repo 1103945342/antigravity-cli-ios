@@ -6,6 +6,7 @@ set -eu
 : "${LUROS_PREFIX?}"
 
 version=1.5.25
+revision="${AGY_PACKAGE_REVISION:-4}"
 sha256=e9ed99d5c5fda4dd3e426382e1b4d89965f52bfedea5883f9539225cb3f408c7
 url=https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.25/agy_cli_mac_arm64.tar.gz
 stage="$(mktemp -d "${TMPDIR:?}agy-package.XXXXXX")"
@@ -14,8 +15,12 @@ trap 'rm -rf -- "${stage:?}" "${work:?}"' EXIT
 
 archive="${work:?}/agy_cli_mac_arm64.tar.gz"
 curl -fL --retry 2 "$url" -o "$archive"
-actual="$(sha256sum "$archive" | cut -d' ' -f1)"
-[ "$actual" = "$sha256" ] || { echo "SHA-256 mismatch: $actual" >&2; exit 1; }
+if command -v sha256sum >/dev/null 2>&1; then
+    actual="$(sha256sum "$archive" | cut -d' ' -f1)"
+else
+    actual="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
+fi
+[ -n "$actual" ] && [ "$actual" = "$sha256" ] || { echo "SHA-256 mismatch: $actual" >&2; exit 1; }
 tar -xzf "$archive" -C "$work" antigravity
 binary="${work:?}/antigravity"
 
@@ -78,16 +83,26 @@ cp "${binary:?}" "${usr:?}/libexec/antigravity/agy"
 chmod 0755 "${usr:?}/libexec/antigravity/agy"
 launcher="${usr:?}/bin/agy"
 case "$LUROS_BOOTSTRAP" in
-    roothide) clang -arch arm64e -Wall -Wextra -Werror -Os luros/agy_launcher.c -o "$launcher" ;;
-    rootless) clang -arch arm64 -arch arm64e -Wall -Wextra -Werror -Os luros/agy_launcher.c -o "$launcher" ;;
+    roothide)
+        clang -target arm64e-apple-ios16.0 -Wall -Wextra -Werror -Os luros/agy_launcher.c -o "$launcher"
+        ;;
+    rootless)
+        slices="${work:?}/launcher-slices"
+        mkdir -p "${slices:?}"
+        clang -target arm64-apple-ios16.0 -Wall -Wextra -Werror -Os luros/agy_launcher.c -o "${slices:?}/arm64"
+        clang -target arm64e-apple-ios16.0 -Wall -Wextra -Werror -Os luros/agy_launcher.c -o "${slices:?}/arm64e"
+        lipo -create "${slices:?}/arm64" "${slices:?}/arm64e" -output "$launcher"
+        ;;
     *) echo "unsupported bootstrap: $LUROS_BOOTSTRAP" >&2; exit 1 ;;
 esac
 ldid -S"$LUROS_PROJECT_ROOT/Packaging/Tool.entitlements" "$launcher"
-PATH=/usr/bin:/bin "$launcher" --version
+if [ "${AGY_SKIP_NATIVE_VERSION_CHECK:-0}" != 1 ]; then
+    PATH=/usr/bin:/bin "$launcher" --version
+fi
 cat > "${stage:?}/DEBIAN/control" <<EOF
 Package: local.luros.antigravity.cli
 Name: Antigravity CLI (iOS)
-Version: ${version}-4
+Version: ${version}-${revision}
 Architecture: ${LUROS_ARCHITECTURE}
 Section: Development
 Priority: optional
