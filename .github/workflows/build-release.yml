@@ -99,31 +99,31 @@ jobs:
           test "$got" = "$want"
           test "$(lipo -archs "$cli")" = arm64
           python3 - "$launcher" "$cli" <<'PY'
-import struct, sys
-for path in sys.argv[1:]:
-    with open(path, 'rb') as f:
-        data = f.read()
-    magic = struct.unpack_from('>I', data, 0)[0]
-    if magic == 0xcafebabe:
-        count = struct.unpack_from('>I', data, 4)[0]
-        offsets = [struct.unpack_from('>IIIII', data, 8 + i * 20)[2] for i in range(count)]
-    else:
-        offsets = [0]
-    for off in offsets:
-        if struct.unpack_from('<I', data, off)[0] != 0xfeedfacf:
-            raise SystemExit('not a 64-bit Mach-O: ' + path)
-        ncmds = struct.unpack_from('<I', data, off + 16)[0]
-        cur = off + 32
-        platform = None
-        for _ in range(ncmds):
-            cmd, size = struct.unpack_from('<II', data, cur)
-            if cmd == 0x32:
-                platform = struct.unpack_from('<I', data, cur + 8)[0]
-            cur += size
-        if platform != 2:
-            raise SystemExit(f'{path}: expected iOS platform, got {platform}')
-print('Mach-O iOS platforms verified')
-PY
+          import struct, sys
+          for path in sys.argv[1:]:
+              with open(path, 'rb') as f:
+                  data = f.read()
+              magic = struct.unpack_from('>I', data, 0)[0]
+              if magic == 0xcafebabe:
+                  count = struct.unpack_from('>I', data, 4)[0]
+                  offsets = [struct.unpack_from('>IIIII', data, 8 + i * 20)[2] for i in range(count)]
+              else:
+                  offsets = [0]
+              for off in offsets:
+                  if struct.unpack_from('<I', data, off)[0] != 0xfeedfacf:
+                      raise SystemExit('not a 64-bit Mach-O: ' + path)
+                  ncmds = struct.unpack_from('<I', data, off + 16)[0]
+                  cur = off + 32
+                  platform = None
+                  for _ in range(ncmds):
+                      cmd, size = struct.unpack_from('<II', data, cur)
+                      if cmd == 0x32:
+                          platform = struct.unpack_from('<I', data, cur + 8)[0]
+                      cur += size
+                  if platform != 2:
+                      raise SystemExit(f'{path}: expected iOS platform, got {platform}')
+          print('Mach-O iOS platforms verified')
+          PY
           for binary in "$launcher" "$cli"; do
             ldid -e "$binary" | grep -q 'platform-application'
             ldid -e "$binary" | grep -q 'no-sandbox'
