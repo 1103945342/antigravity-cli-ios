@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: ios-release-${{ github.ref }}
+  group: ios-release-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
