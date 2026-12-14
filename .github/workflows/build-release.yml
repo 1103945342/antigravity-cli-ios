@@ -63,7 +63,7 @@ jobs:
   build:
     needs: resolve
     if: needs.resolve.outputs.should_build == 'true'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -83,18 +83,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check Apple Silicon macOS runner
+      - name: Check macOS runner
         run: |
           set -euo pipefail
           echo "Host: $(uname -s) $(uname -m)"
           test "$(uname -s)" = Darwin
-          test "$(uname -m)" = arm64
 
       - name: Install ldid and dpkg-deb
         run: |
           set -euo pipefail
           brew install ldid dpkg
-          export PATH="/opt/homebrew/bin:$PATH"
+          export PATH="$(brew --prefix)/bin:$PATH"
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           command -v ldid
           command -v dpkg-deb
           sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -107,7 +107,7 @@ jobs:
           root="$(mktemp -d "$RUNNER_TEMP/launcher.XXXXXX")"
           trap 'rm -rf -- "${root:?}"' EXIT
           mkdir -p "$root/bin" "$root/libexec/antigravity"
-          clang -arch arm64 -Wall -Wextra -Werror -Os luros/agy_launcher.c -o "$root/bin/agy"
+          clang -Wall -Wextra -Werror -Os luros/agy_launcher.c -o "$root/bin/agy"
           cat > "$root/libexec/antigravity/agy" <<'SH'
           #!/bin/sh
           printf 'PATH=%s\n' "$PATH"
@@ -137,7 +137,7 @@ jobs:
           TMPDIR: ${{ runner.temp }}/
         run: |
           set -euo pipefail
-          export PATH="/opt/homebrew/bin:$PATH"
+          export PATH="$(brew --prefix)/bin:$PATH"
           mkdir -p "$LUROS_PACKAGE_DIR"
           sh luros/build.sh
           test "$(find "$LUROS_PACKAGE_DIR" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')" = 1
@@ -151,7 +151,7 @@ jobs:
           LAUNCHER_ARCHS: ${{ matrix.launcher_archs }}
         run: |
           set -euo pipefail
-          export PATH="/opt/homebrew/bin:$PATH"
+          export PATH="$(brew --prefix)/bin:$PATH"
           deb="$(find "$LUROS_PACKAGE_DIR" -maxdepth 1 -name '*.deb' -print -quit)"
           test -n "$deb"
           test "$(dpkg-deb -f "$deb" Package)" = local.luros.antigravity.cli
