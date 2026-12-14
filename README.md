@@ -1,8 +1,14 @@
 # Antigravity CLI for jailbroken iOS (unofficial)
 
-非官方 iOS 适配。GitHub Actions 每次推送自动在 Apple Silicon macOS 运行器上构建 roothide 和 rootless 两个 `.deb`，并发布到 [Releases](https://github.com/1103945342/antigravity-cli-ios/releases)。按设备 bootstrap 下载对应包安装，然后在终端直接运行 `agy`。下方为上游说明，macOS 安装命令不适用于 iOS。
+非官方 iOS 适配。GitHub Actions 每 6 小时、每次推送 `main` 或手动触发时自动获取官方最新稳定版，校验官方 SHA-256，按 Mach-O 和 Go pclntab 自动定位路径补丁，构建 roothide 和 rootless 两个 `.deb`，验证通过后自动发布到 [Releases](https://github.com/1103945342/antigravity-cli-ios/releases)。
 
-[上游预检](https://github.com/1103945342/antigravity-cli-ios/actions/workflows/upstream.yml) 每六小时、推送 main 或手动触发，下载官方稳定版并校验 SHA-256 和补丁字节。当前补丁绑定固定版本的 Go 地址和指令；升级需复核 `luros/patch_executable_path.py`、更新 `luros/build.sh` 后推送，构建发布工作流会自动生成新包和新 Release。
+## 安装
+
+1. 在 Releases 下载匹配设备的包：roothide 用 `iphoneos-arm64e`，rootless 用 `iphoneos-arm64`。
+2. 用包管理器安装。
+3. 在终端直接运行 `agy`，不需要手动改 `PATH` 或输入启动参数。
+
+[上游预检](https://github.com/1103945342/antigravity-cli-ios/actions/workflows/upstream.yml) 每六小时、推送 main 或手动触发，下载官方稳定版并校验 SHA-256 和补丁字节。新版本若改变 Go 运行时结构导致自动补丁失败，构建会失败并且不会发布。下方为上游说明，macOS 安装命令不适用于 iOS。
 
 # Antigravity CLI
 Antigravity CLI understands your codebase, makes edits with your permission, and executes commands — right from your terminal.

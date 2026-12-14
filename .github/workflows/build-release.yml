@@ -3,6 +3,8 @@ name: Build and release iOS packages
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '23 */6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -13,9 +15,56 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.latest.outputs.version }}
+      sha256: ${{ steps.latest.outputs.sha256 }}
+      url: ${{ steps.latest.outputs.url }}
+      should_build: ${{ steps.latest.outputs.should_build }}
+    steps:
+      - name: Resolve latest upstream stable release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/google-antigravity/antigravity-cli/releases/latest > "$RUNNER_TEMP/latest.json"
+          tag="$(jq -er '.tag_name' "$RUNNER_TEMP/latest.json")"
+          version="${tag#v}"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error title=Unexpected upstream tag::$tag"
+            exit 1
+          fi
+          url="$(jq -er '.assets[] | select(.name == "agy_cli_mac_arm64.tar.gz") | .browser_download_url' "$RUNNER_TEMP/latest.json")"
+          digest="$(jq -er '.assets[] | select(.name == "agy_cli_mac_arm64.tar.gz") | .digest' "$RUNNER_TEMP/latest.json")"
+          if ! [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error title=Missing upstream digest::$digest"
+            exit 1
+          fi
+          sha256="${digest#sha256:}"
+          should_build=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            released="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '.[].tagName' | grep -E "^v${version}(-|$)" | head -n 1 || true)"
+            if [ -n "$released" ]; then
+              should_build=false
+              echo "Upstream $version is already released as $released; skipping."
+            fi
+          fi
+          {
+            echo "version=$version"
+            echo "sha256=$sha256"
+            echo "url=$url"
+            echo "should_build=$should_build"
+          } >> "$GITHUB_OUTPUT"
+          echo "Upstream: $version ($digest), build=$should_build" >> "$GITHUB_STEP_SUMMARY"
+
   build:
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +101,26 @@ jobs:
           test -d "$sdk"
           echo "SDKROOT=$sdk" >> "$GITHUB_ENV"
 
+      - name: Test launcher path setup and argument forwarding
+        run: |
+          set -euo pipefail
+          root="$(mktemp -d "$RUNNER_TEMP/launcher.XXXXXX")"
+          trap 'rm -rf -- "${root:?}"' EXIT
+          mkdir -p "$root/bin" "$root/libexec/antigravity"
+          clang -arch arm64 -Wall -Wextra -Werror -Os luros/agy_launcher.c -o "$root/bin/agy"
+          cat > "$root/libexec/antigravity/agy" <<'SH'
+          #!/bin/sh
+          printf 'PATH=%s\n' "$PATH"
+          printf 'ARG=%s\n' "$@"
+          SH
+          chmod +x "$root/bin/agy" "$root/libexec/antigravity/agy"
+          expected_bin="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$root/bin")"
+          out="$(cd "$root" && PATH=/usr/bin:/bin ./bin/agy --version 'two words')"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -Fx "PATH=$expected_bin:/usr/bin:/bin" >/dev/null
+          printf '%s\n' "$out" | grep -Fx "ARG=--version" >/dev/null
+          printf '%s\n' "$out" | grep -Fx "ARG=two words" >/dev/null
+
       - name: Build deb
         env:
           LUROS_PROJECT_ROOT: ${{ github.workspace }}
@@ -60,6 +129,9 @@ jobs:
           LUROS_ARCHITECTURE: ${{ matrix.architecture }}
           LUROS_BUILD_ID: ci-${{ github.run_id }}-${{ matrix.bootstrap }}
           LUROS_PREFIX: ${{ matrix.prefix }}
+          AGY_VERSION: ${{ needs.resolve.outputs.version }}
+          AGY_SHA256: ${{ needs.resolve.outputs.sha256 }}
+          AGY_URL: ${{ needs.resolve.outputs.url }}
           AGY_PACKAGE_REVISION: 4.${{ github.run_number }}
           AGY_SKIP_NATIVE_VERSION_CHECK: '1'
           TMPDIR: ${{ runner.temp }}/
@@ -70,10 +142,11 @@ jobs:
           sh luros/build.sh
           test "$(find "$LUROS_PACKAGE_DIR" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')" = 1
 
-      - name: Verify package layout, architectures and entitlements
+      - name: Verify package layout, patch and entitlements
         env:
           LUROS_PACKAGE_DIR: ${{ github.workspace }}/dist/${{ matrix.bootstrap }}
           EXPECTED_ARCH: ${{ matrix.architecture }}
+          EXPECTED_UPSTREAM: ${{ needs.resolve.outputs.version }}
           PREFIX: ${{ matrix.prefix }}
           LAUNCHER_ARCHS: ${{ matrix.launcher_archs }}
         run: |
@@ -85,8 +158,11 @@ jobs:
           test "$(dpkg-deb -f "$deb" Architecture)" = "$EXPECTED_ARCH"
           version="$(dpkg-deb -f "$deb" Version)"
           case "$version" in
-            1.5.25-4.*) ;;
-            *) echo "::error title=Unexpected package version::${version}"; exit 1 ;;
+            "${EXPECTED_UPSTREAM}-4."*) ;;
+            *)
+              echo "::error title=Unexpected package version::${version}, expected ${EXPECTED_UPSTREAM}-4.*"
+              exit 1
+              ;;
           esac
           root="$(mktemp -d)"
           dpkg-deb -x "$deb" "$root"
@@ -124,6 +200,7 @@ jobs:
                       raise SystemExit(f'{path}: expected iOS platform, got {platform}')
           print('Mach-O iOS platforms verified')
           PY
+          python3 luros/patch_executable_path.py "$cli" --verify
           for binary in "$launcher" "$cli"; do
             ldid -e "$binary" | grep -q 'platform-application'
             ldid -e "$binary" | grep -q 'no-sandbox'
@@ -172,7 +249,7 @@ jobs:
           {
             echo "## Antigravity CLI for iOS $version"
             echo
-            echo "Automatically built from \`$GITHUB_SHA\` by GitHub Actions."
+            echo "Automatically built from \`$GITHUB_SHA\` by GitHub Actions after resolving the latest upstream stable release."
             echo
             echo "- roothide: \`$(basename "$roothide")\`"
             echo "- rootless: \`$(basename "$rootless")\`"

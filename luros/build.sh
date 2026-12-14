@@ -5,10 +5,13 @@ set -eu
 : "${LUROS_BUILD_ID:?}" "${TMPDIR:?}"
 : "${LUROS_PREFIX?}"
 
-version=1.5.25
+version="${AGY_VERSION:-1.5.30}"
 revision="${AGY_PACKAGE_REVISION:-4}"
-sha256=e9ed99d5c5fda4dd3e426382e1b4d89965f52bfedea5883f9539225cb3f408c7
-url=https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.25/agy_cli_mac_arm64.tar.gz
+sha256="${AGY_SHA256:-c211043dbfdc7883dd93be668cddb0677fb95ddfeaeb5a14a732016c8755bb5e}"
+url="${AGY_URL:-https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_mac_arm64.tar.gz}"
+case "$version" in [0-9]*.[0-9]*.[0-9]*) ;; *) echo "invalid version: $version" >&2; exit 1 ;; esac
+case "$sha256" in ''|*[!0-9a-f]*) echo "invalid SHA-256: $sha256" >&2; exit 1 ;; esac
+[ "${#sha256}" -eq 64 ] || { echo "invalid SHA-256 length" >&2; exit 1; }
 stage="$(mktemp -d "${TMPDIR:?}agy-package.XXXXXX")"
 work="$(mktemp -d "${TMPDIR:?}agy-work.XXXXXX")"
 trap 'rm -rf -- "${stage:?}" "${work:?}"' EXIT
