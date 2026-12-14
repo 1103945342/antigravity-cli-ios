@@ -99,7 +99,6 @@ jobs:
           command -v dpkg-deb
           sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
           test -d "$sdk"
-          echo "SDKROOT=$sdk" >> "$GITHUB_ENV"
 
       - name: Test launcher path setup and argument forwarding
         run: |
@@ -138,6 +137,7 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="$(brew --prefix)/bin:$PATH"
+          export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
           mkdir -p "$LUROS_PACKAGE_DIR"
           sh luros/build.sh
           test "$(find "$LUROS_PACKAGE_DIR" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')" = 1
