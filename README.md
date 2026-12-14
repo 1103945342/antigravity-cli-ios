@@ -1,5 +1,10 @@
-# Antigravity CLI
+# Antigravity CLI for jailbroken iOS (unofficial)
 
+非官方 iOS 适配。使用 Luros 工作区构建，安装后在终端运行 `agy`。下方为上游说明，macOS 安装命令不适用于 iOS。
+
+[上游预检](https://github.com/1103945342/antigravity-cli-ios/actions/workflows/upstream.yml) 每六小时、推送 main 或手动触发，下载官方稳定版并校验 SHA-256 和补丁字节。预检不修改锁定版本，不代表运行兼容。升级需复核 Go 地址和指令，更新 `luros/build.sh`，通过 Luros 构建并实机验证后发布。
+
+# Antigravity CLI
 Antigravity CLI understands your codebase, makes edits with your permission, and executes commands — right from your terminal.
 
 - **Official Docs**: [antigravity.google/docs/cli/overview](https://antigravity.google/docs/cli/overview)
