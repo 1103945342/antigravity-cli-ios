@@ -10,6 +10,7 @@ revision="${AGY_PACKAGE_REVISION:-4}"
 sha256="${AGY_SHA256:-c211043dbfdc7883dd93be668cddb0677fb95ddfeaeb5a14a732016c8755bb5e}"
 url="${AGY_URL:-https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_mac_arm64.tar.gz}"
 case "$version" in [0-9]*.[0-9]*.[0-9]*) ;; *) echo "invalid version: $version" >&2; exit 1 ;; esac
+case "$revision" in ''|*[!0-9.]*) echo "invalid package revision: $revision" >&2; exit 1 ;; esac
 case "$sha256" in ''|*[!0-9a-f]*) echo "invalid SHA-256: $sha256" >&2; exit 1 ;; esac
 [ "${#sha256}" -eq 64 ] || { echo "invalid SHA-256 length" >&2; exit 1; }
 stage="$(mktemp -d "${TMPDIR:?}agy-package.XXXXXX")"
@@ -107,9 +108,12 @@ Package: local.luros.antigravity.cli
 Name: Antigravity CLI (iOS)
 Version: ${version}-${revision}
 Architecture: ${LUROS_ARCHITECTURE}
+Author: Google Antigravity
+Maintainer: Google Antigravity
 Section: Development
 Priority: optional
-Maintainer: Luros User
+Homepage: https://antigravity.google/product/antigravity-cli
+Icon: https://raw.githubusercontent.com/1103945342/antigravity-cli-ios/main/Packaging/icon.png
 Description: Antigravity CLI adapted to run on jailbroken iOS.
 EOF
 dpkg-deb -b --root-owner-group "$stage" "${LUROS_PACKAGE_DIR:?}/"
