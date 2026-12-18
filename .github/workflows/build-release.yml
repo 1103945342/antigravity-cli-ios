@@ -63,7 +63,7 @@ jobs:
   build:
     needs: resolve
     if: needs.resolve.outputs.should_build == 'true'
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 40
     strategy:
       fail-fast: false
@@ -90,6 +90,10 @@ jobs:
           test "$(uname -s)" = Darwin
 
       - name: Install ldid and dpkg-deb
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_ANALYTICS: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
           set -euo pipefail
           brew install ldid dpkg
