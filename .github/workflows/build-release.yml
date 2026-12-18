@@ -63,7 +63,7 @@ jobs:
   build:
     needs: resolve
     if: needs.resolve.outputs.should_build == 'true'
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 40
     strategy:
       fail-fast: false
