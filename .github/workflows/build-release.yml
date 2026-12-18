@@ -64,19 +64,7 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.should_build == 'true'
     runs-on: macos-26
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - bootstrap: roothide
-            architecture: iphoneos-arm64e
-            prefix: ''
-            launcher_archs: arm64e
-          - bootstrap: rootless
-            architecture: iphoneos-arm64
-            prefix: /var/jb
-            launcher_archs: arm64 arm64e
+    timeout-minutes: 45
     steps:
       - name: Check out source
         uses: actions/checkout@v4
@@ -124,155 +112,91 @@ jobs:
           printf '%s\n' "$out" | grep -Fx "ARG=--version" >/dev/null
           printf '%s\n' "$out" | grep -Fx "ARG=two words" >/dev/null
 
-      - name: Build deb
+      - name: Build debs
         env:
-          LUROS_PROJECT_ROOT: ${{ github.workspace }}
-          LUROS_PACKAGE_DIR: ${{ github.workspace }}/dist/${{ matrix.bootstrap }}
-          LUROS_BOOTSTRAP: ${{ matrix.bootstrap }}
-          LUROS_ARCHITECTURE: ${{ matrix.architecture }}
-          LUROS_BUILD_ID: ci-${{ github.run_id }}-${{ matrix.bootstrap }}
-          LUROS_PREFIX: ${{ matrix.prefix }}
           AGY_VERSION: ${{ needs.resolve.outputs.version }}
           AGY_SHA256: ${{ needs.resolve.outputs.sha256 }}
           AGY_URL: ${{ needs.resolve.outputs.url }}
-          AGY_PACKAGE_REVISION: 4.${{ github.run_number }}
-          AGY_SKIP_NATIVE_VERSION_CHECK: '1'
-          TMPDIR: ${{ runner.temp }}/
         run: |
           set -euo pipefail
           export PATH="$(brew --prefix)/bin:$PATH"
           export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
-          mkdir -p "$LUROS_PACKAGE_DIR"
-          sh luros/build.sh
-          test "$(find "$LUROS_PACKAGE_DIR" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')" = 1
+          export LUROS_PROJECT_ROOT="$PWD"
+          export LUROS_BUILD_ID="ci-${{ github.run_id }}"
+          export AGY_PACKAGE_REVISION="4.${{ github.run_number }}"
+          export AGY_SKIP_NATIVE_VERSION_CHECK=1
+          export TMPDIR="${{ runner.temp }}/"
+          build_one() {
+            bootstrap="$1"
+            export LUROS_BOOTSTRAP="$bootstrap"
+            export LUROS_ARCHITECTURE="$2"
+            export LUROS_PREFIX="$3"
+            export LUROS_PACKAGE_DIR="$PWD/dist/$bootstrap"
+            mkdir -p "$LUROS_PACKAGE_DIR"
+            sh luros/build.sh
+            test "$(find "$LUROS_PACKAGE_DIR" -maxdepth 1 -name '*.deb' | wc -l | tr -d ' ')" = 1
+          }
+          build_one roothide iphoneos-arm64e ''
+          build_one rootless iphoneos-arm64 /var/jb
 
-      - name: Verify package layout, patch and entitlements
+      - name: Verify package layout, patches and entitlements
         env:
-          LUROS_PACKAGE_DIR: ${{ github.workspace }}/dist/${{ matrix.bootstrap }}
-          EXPECTED_ARCH: ${{ matrix.architecture }}
           EXPECTED_UPSTREAM: ${{ needs.resolve.outputs.version }}
-          PREFIX: ${{ matrix.prefix }}
-          LAUNCHER_ARCHS: ${{ matrix.launcher_archs }}
         run: |
           set -euo pipefail
           export PATH="$(brew --prefix)/bin:$PATH"
-          deb="$(find "$LUROS_PACKAGE_DIR" -maxdepth 1 -name '*.deb' -print -quit)"
-          test -n "$deb"
-          test "$(dpkg-deb -f "$deb" Package)" = local.luros.antigravity.cli
-          test "$(dpkg-deb -f "$deb" Architecture)" = "$EXPECTED_ARCH"
-          version="$(dpkg-deb -f "$deb" Version)"
-          case "$version" in
-            "${EXPECTED_UPSTREAM}-4."*) ;;
-            *)
-              echo "::error title=Unexpected package version::${version}, expected ${EXPECTED_UPSTREAM}-4.*"
-              exit 1
-              ;;
-          esac
-          root="$(mktemp -d)"
-          dpkg-deb -x "$deb" "$root"
-          launcher="$root$PREFIX/usr/bin/agy"
-          cli="$root$PREFIX/usr/libexec/antigravity/agy"
-          test -x "$launcher"
-          test -x "$cli"
-          got="$(lipo -archs "$launcher" | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')"
-          want="$(printf '%s\n' $LAUNCHER_ARCHS | sort | tr '\n' ' ' | sed 's/ $//')"
-          test "$got" = "$want"
-          test "$(lipo -archs "$cli")" = arm64
-          python3 - "$launcher" "$cli" <<'PY'
-          import struct, sys
-          DYLIB_COMMANDS = {0x0c, 0x18, 0x1f, 0x20, 0x23, 0x80000018, 0x8000001f, 0x80000023}
-          STUB_POLICIES = {
-              b'_AXIsProcessTrusted': b'\x00\x00\x80\x52\xc0\x03\x5f\xd6\x1f\x20\x03\xd5',
-              b'_CGPreflightScreenCaptureAccess': b'\x00\x00\x80\x52\xc0\x03\x5f\xd6\x1f\x20\x03\xd5',
-              b'_CGRequestScreenCaptureAccess': b'\xc0\x03\x5f\xd6\x1f\x20\x03\xd5\x1f\x20\x03\xd5',
+          verify_one() {
+            bootstrap="$1"
+            expected_arch="$2"
+            prefix="$3"
+            LAUNCHER_ARCHS="$4"
+            dir="$PWD/dist/$bootstrap"
+            deb="$(find "$dir" -maxdepth 1 -name '*.deb' -print -quit)"
+            test -n "$deb"
+            test "$(dpkg-deb -f "$deb" Package)" = local.luros.antigravity.cli
+            test "$(dpkg-deb -f "$deb" Architecture)" = "$expected_arch"
+            version="$(dpkg-deb -f "$deb" Version)"
+            case "$version" in
+              "${EXPECTED_UPSTREAM}-4."*) ;;
+              *)
+                echo "::error title=Unexpected package version::${version}, expected ${EXPECTED_UPSTREAM}-4.*"
+                exit 1
+                ;;
+            esac
+            root="$(mktemp -d)"
+            dpkg-deb -x "$deb" "$root"
+            launcher="$root$prefix/usr/bin/agy"
+            cli="$root$prefix/usr/libexec/antigravity/agy"
+            test -x "$launcher"
+            test -x "$cli"
+            got="$(lipo -archs "$launcher" | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')"
+            want="$(printf '%s\n' $LAUNCHER_ARCHS | sort | tr '\n' ' ' | sed 's/ $//')"
+            test "$got" = "$want"
+            test "$(lipo -archs "$cli")" = arm64
+            python3 luros/verify_ios_binary.py "$launcher" "$cli"
+            python3 luros/patch_executable_path.py "$cli" --verify
+            for binary in "$launcher" "$cli"; do
+              ldid -e "$binary" | grep -q 'platform-application'
+              ldid -e "$binary" | grep -q 'no-sandbox'
+            done
+            echo "$version $expected_arch packages verified" >> "$GITHUB_STEP_SUMMARY"
           }
-          for path in sys.argv[1:]:
-              with open(path, 'rb') as f:
-                  data = f.read()
-              magic = struct.unpack_from('>I', data, 0)[0]
-              if magic == 0xcafebabe:
-                  count = struct.unpack_from('>I', data, 4)[0]
-                  offsets = [struct.unpack_from('>IIIII', data, 8 + i * 20)[2] for i in range(count)]
-              else:
-                  offsets = [0]
-              for off in offsets:
-                  if struct.unpack_from('<I', data, off)[0] != 0xfeedfacf:
-                      raise SystemExit('not a 64-bit Mach-O: ' + path)
-                  ncmds = struct.unpack_from('<I', data, off + 16)[0]
-                  cur = off + 32
-                  platform = None
-                  for _ in range(ncmds):
-                      cmd, size = struct.unpack_from('<II', data, cur)
-                      if cmd == 0x32:
-                          platform = struct.unpack_from('<I', data, cur + 8)[0]
-                      cur += size
-                  if platform != 2:
-                      raise SystemExit(f'{path}: expected iOS platform, got {platform}')
-          with open(sys.argv[2], 'rb') as f:
-              cli = f.read()
-          if struct.unpack_from('<I', cli, 0)[0] != 0xfeedfacf:
-              raise SystemExit('CLI is not a thin 64-bit Mach-O')
-          ncmds = struct.unpack_from('<I', cli, 16)[0]
-          cur = 32
-          sections = {}
-          symtab = indirect = None
-          for _ in range(ncmds):
-              cmd, size = struct.unpack_from('<II', cli, cur)
-              if cmd in DYLIB_COMMANDS:
-                  name_off = struct.unpack_from('<I', cli, cur + 8)[0]
-                  name = cli[cur + name_off:cur + size].split(b'\0', 1)[0]
-                  if b'/Versions/' in name:
-                      raise SystemExit('unrewritten macOS framework path: ' + name.decode())
-                  if b'ApplicationServices.framework' in name and cmd != 0x80000018:
-                      raise SystemExit('ApplicationServices must be a weak dependency')
-              elif cmd == 0x19:
-                  nsects = struct.unpack_from('<I', cli, cur + 64)[0]
-                  for i in range(nsects):
-                      s = cur + 72 + i * 80
-                      sect = cli[s:s + 16].split(b'\0', 1)[0]
-                      seg = cli[s + 16:s + 32].split(b'\0', 1)[0]
-                      addr, sz = struct.unpack_from('<QQ', cli, s + 32)
-                      soff, align, reloff, nreloc, flags, res1, res2, res3 = struct.unpack_from('<IIIIIIII', cli, s + 48)
-                      sections[(seg, sect)] = (soff, sz, res1, res2)
-              elif cmd == 0x2:
-                  symtab = struct.unpack_from('<IIII', cli, cur + 8)
-              elif cmd == 0xb:
-                  indirect = struct.unpack_from('<II', cli, cur + 56)
-              cur += size
-          if symtab and indirect and (b'__TEXT', b'__stubs') in sections:
-              symoff, nsyms, stroff, strsize = symtab
-              indoff, nindirect = indirect
-              soff, ssize, res1, res2 = sections[(b'__TEXT', b'__stubs')]
-              stub_size = res2 or 12
-              for i in range(ssize // stub_size):
-                  si = struct.unpack_from('<I', cli, indoff + (res1 + i) * 4)[0]
-                  if si & 0xc0000000 or si >= nsyms:
-                      continue
-                  strx = struct.unpack_from('<I', cli, symoff + si * 16)[0]
-                  if strx >= strsize:
-                      continue
-                  end = cli.find(b'\0', stroff + strx)
-                  name = cli[stroff + strx:end]
-                  policy = STUB_POLICIES.get(name)
-                  if policy is None:
-                      continue
-                  got = cli[soff + i * stub_size:soff + i * stub_size + len(policy)]
-                  if got != policy:
-                      raise SystemExit('missing macOS-only stub patch: ' + name.decode())
-          print('Mach-O iOS platforms, framework paths and compatibility stubs verified')
-          PY
-          python3 luros/patch_executable_path.py "$cli" --verify
-          for binary in "$launcher" "$cli"; do
-            ldid -e "$binary" | grep -q 'platform-application'
-            ldid -e "$binary" | grep -q 'no-sandbox'
-          done
-          echo "$version $EXPECTED_ARCH packages verified" >> "$GITHUB_STEP_SUMMARY"
+          verify_one roothide iphoneos-arm64e '' arm64e
+          verify_one rootless iphoneos-arm64 /var/jb 'arm64 arm64e'
 
-      - name: Upload deb
+      - name: Upload roothide deb
         uses: actions/upload-artifact@v4
         with:
-          name: deb-${{ matrix.bootstrap }}
-          path: ${{ github.workspace }}/dist/${{ matrix.bootstrap }}/*.deb
+          name: deb-roothide
+          path: ${{ github.workspace }}/dist/roothide/*.deb
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload rootless deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-rootless
+          path: ${{ github.workspace }}/dist/rootless/*.deb
           if-no-files-found: error
           retention-days: 7
 
