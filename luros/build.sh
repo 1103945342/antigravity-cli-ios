@@ -5,20 +5,25 @@ set -eu
 : "${LUROS_BUILD_ID:?}" "${TMPDIR:?}"
 : "${LUROS_PREFIX?}"
 
-version="${AGY_VERSION:-1.5.30}"
+version="${AGY_VERSION:-1.6.0}"
 revision="${AGY_PACKAGE_REVISION:-4}"
-sha256="${AGY_SHA256:-c211043dbfdc7883dd93be668cddb0677fb95ddfeaeb5a14a732016c8755bb5e}"
-url="${AGY_URL:-https://github.com/google-antigravity/antigravity-cli/releases/download/1.5.30/agy_cli_mac_arm64.tar.gz}"
+sha256="${AGY_SHA256:-5830673a80a70354ac4138610536c99994973de7a2f7545a09ad975101bdeab0}"
+url="${AGY_URL:-https://github.com/google-antigravity/antigravity-cli/releases/download/1.6.0/agy_cli_mac_arm64.tar.gz}"
 case "$version" in [0-9]*.[0-9]*.[0-9]*) ;; *) echo "invalid version: $version" >&2; exit 1 ;; esac
 case "$revision" in ''|*[!0-9.]*) echo "invalid package revision: $revision" >&2; exit 1 ;; esac
 case "$sha256" in ''|*[!0-9a-f]*) echo "invalid SHA-256: $sha256" >&2; exit 1 ;; esac
 [ "${#sha256}" -eq 64 ] || { echo "invalid SHA-256 length" >&2; exit 1; }
 stage="$(mktemp -d "${TMPDIR:?}agy-package.XXXXXX")"
 work="$(mktemp -d "${TMPDIR:?}agy-work.XXXXXX")"
-trap 'rm -rf -- "${stage:?}" "${work:?}"' EXIT
+smoke=""
+cleanup() {
+    rm -rf -- "${stage:?}" "${work:?}"
+    if [ -n "$smoke" ]; then rm -rf -- "${smoke:?}"; fi
+}
+trap cleanup EXIT
 
 archive="${work:?}/agy_cli_mac_arm64.tar.gz"
-curl -fL --retry 2 "$url" -o "$archive"
+curl --http1.1 -fL --retry 5 --retry-all-errors -C - "$url" -o "$archive"
 if command -v sha256sum >/dev/null 2>&1; then
     actual="$(sha256sum "$archive" | cut -d' ' -f1)"
 else
@@ -29,19 +34,20 @@ tar -xzf "$archive" -C "$work" antigravity
 binary="${work:?}/antigravity"
 
 python3 - "$binary" <<'PY'
-import struct, sys
+import os, re, struct, sys
 p = sys.argv[1]
-replacements = {
-    b'/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation': b'/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation',
-    b'/System/Library/Frameworks/Security.framework/Versions/A/Security': b'/System/Library/Frameworks/Security.framework/Security',
-    b'/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation': b'/System/Library/Frameworks/AVFoundation.framework/AVFoundation',
-    b'/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation': b'/System/Library/Frameworks/Foundation.framework/Foundation',
-    b'/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox': b'/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox',
-    b'/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio': b'/System/Library/Frameworks/CoreAudio.framework/CoreAudio',
-    b'/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit': b'/System/Library/Frameworks/IOKit.framework/IOKit',
-    b'/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices': b'/System/Library/Frameworks/CoreServices.framework/CoreServices',
+weak_frameworks = {b'ApplicationServices'}
+stub_policies = {
+    b'_AXIsProcessTrusted': b'\x00\x00\x80\x52\xc0\x03\x5f\xd6\x1f\x20\x03\xd5',
+    b'_CGPreflightScreenCaptureAccess': b'\x00\x00\x80\x52\xc0\x03\x5f\xd6\x1f\x20\x03\xd5',
+    b'_CGRequestScreenCaptureAccess': b'\xc0\x03\x5f\xd6\x1f\x20\x03\xd5\x1f\x20\x03\xd5',
 }
+framework_re = re.compile(rb'^/System/Library/Frameworks/([^/]+)\.framework/')
 dylib_commands = {0x0c, 0x18, 0x1f, 0x20, 0x23, 0x80000018, 0x8000001f, 0x80000023}
+rewritten = set()
+sections = {}
+symtab = None
+indirect = None
 with open(p, 'r+b') as f:
     hdr = f.read(32)
     magic, cpu = struct.unpack_from('<Ii', hdr)
@@ -56,7 +62,24 @@ with open(p, 'r+b') as f:
         cmd, size = struct.unpack('<II', raw)
         if size < 8:
             raise SystemExit('invalid Mach-O load command')
-        if cmd == 0x32:
+        if cmd == 0x19:
+            f.seek(off + 64)
+            nsects = struct.unpack('<I', f.read(4))[0]
+            for i in range(nsects):
+                s = off + 72 + i * 80
+                f.seek(s)
+                sectname = f.read(16).split(b'\0', 1)[0]
+                seg = f.read(16).split(b'\0', 1)[0]
+                addr, sz = struct.unpack('<QQ', f.read(16))
+                soff, align, reloff, nreloc, flags, res1, res2, res3 = struct.unpack('<IIIIIIII', f.read(32))
+                sections[(seg, sectname)] = {'offset': soff, 'size': sz, 'res1': res1, 'res2': res2}
+        elif cmd == 0x2:
+            f.seek(off + 8)
+            symtab = struct.unpack('<IIII', f.read(16))
+        elif cmd == 0xb:
+            f.seek(off + 56)
+            indirect = struct.unpack('<II', f.read(8))
+        elif cmd == 0x32:
             f.seek(off + 8)
             f.write(struct.pack('<I', 2))
             found_platform = True
@@ -67,16 +90,64 @@ with open(p, 'r+b') as f:
                 f.seek(off + name_offset)
                 raw_name = f.read(size - name_offset)
                 old = raw_name.split(b'\0', 1)[0]
-                new = replacements.get(old)
-                if new is not None:
+                new = None
+                m = framework_re.match(old)
+                if m is not None:
+                    name = m.group(1)
+                    if name in weak_frameworks:
+                        new = b'/System/Library/Frameworks/' + name + b'.framework/' + name
+                        f.seek(off)
+                        f.write(struct.pack('<I', 0x80000018))
+                    elif b'/Versions/' in old:
+                        new = b'/System/Library/Frameworks/' + name + b'.framework/' + name
+                        rewritten.add(name)
+                if new is not None and new != old:
                     if len(new) >= len(old):
-                        raise SystemExit('replacement install name does not fit')
+                        raise SystemExit(f'replacement install name does not fit: {old!r}')
                     f.seek(off + name_offset)
                     f.write(new + b'\0' * (size - name_offset - len(new)))
         off += size
     if not found_platform:
         raise SystemExit('LC_BUILD_VERSION not found')
+    if not symtab or not indirect:
+        raise SystemExit('missing Mach-O symbol tables')
+    symoff, nsyms, stroff, strsize = symtab
+    indoff, nindirect = indirect
+    if (b'__TEXT', b'__stubs') in sections:
+        stubs = sections[(b'__TEXT', b'__stubs')]
+        stub_size = stubs['res2'] or 12
+        count = stubs['size'] // stub_size
+        patched_stubs = set()
+        for i in range(count):
+            f.seek(indoff + (stubs['res1'] + i) * 4)
+            si = struct.unpack('<I', f.read(4))[0]
+            if si & 0xc0000000 or si >= nsyms:
+                continue
+            f.seek(symoff + si * 16)
+            strx = struct.unpack('<I', f.read(4))[0]
+            if strx >= strsize:
+                continue
+            f.seek(stroff + strx)
+            name = f.read(128).split(b'\0', 1)[0]
+            policy = stub_policies.get(name)
+            if policy is None:
+                continue
+            if stub_size < len(policy):
+                raise SystemExit(f'stub too small for {name!r}')
+            f.seek(stubs['offset'] + i * stub_size)
+            f.write(policy)
+            f.write(b'\x1f\x20\x03\xd5' * (stub_size - len(policy)))
+            patched_stubs.add(name.decode())
+        if patched_stubs:
+            print('patched macOS-only import stubs: ' + ', '.join(sorted(patched_stubs)))
     f.flush()
+sdkroot = os.environ.get('SDKROOT')
+if not sdkroot:
+    raise SystemExit('SDKROOT is required to validate iOS framework dependencies')
+missing = sorted(name.decode() for name in rewritten
+                 if not os.path.isdir(os.path.join(sdkroot, 'System', 'Library', 'Frameworks', name.decode() + '.framework')))
+if missing:
+    raise SystemExit('unsupported upstream framework(s) missing from iOS SDK: ' + ', '.join(missing))
 PY
 
 python3 luros/patch_executable_path.py "$binary"
@@ -101,7 +172,9 @@ case "$LUROS_BOOTSTRAP" in
 esac
 ldid -S"$LUROS_PROJECT_ROOT/Packaging/Tool.entitlements" "$launcher"
 if [ "${AGY_SKIP_NATIVE_VERSION_CHECK:-0}" != 1 ]; then
-    PATH=/usr/bin:/bin "$launcher" --version
+    smoke="$(mktemp -d "/tmp/agy-smoke.XXXXXX")"
+    cp -R "${stage:?}${LUROS_PREFIX}/usr" "${smoke:?}/"
+    PATH=/usr/bin:/bin "${smoke:?}/usr/bin/agy" --version
 fi
 cat > "${stage:?}/DEBIAN/control" <<EOF
 Package: local.luros.antigravity.cli

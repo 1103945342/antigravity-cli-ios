@@ -176,6 +176,12 @@ jobs:
           test "$(lipo -archs "$cli")" = arm64
           python3 - "$launcher" "$cli" <<'PY'
           import struct, sys
+          DYLIB_COMMANDS = {0x0c, 0x18, 0x1f, 0x20, 0x23, 0x80000018, 0x8000001f, 0x80000023}
+          STUB_POLICIES = {
+              b'_AXIsProcessTrusted': b'\x00\x00\x80\x52\xc0\x03\x5f\xd6\x1f\x20\x03\xd5',
+              b'_CGPreflightScreenCaptureAccess': b'\x00\x00\x80\x52\xc0\x03\x5f\xd6\x1f\x20\x03\xd5',
+              b'_CGRequestScreenCaptureAccess': b'\xc0\x03\x5f\xd6\x1f\x20\x03\xd5\x1f\x20\x03\xd5',
+          }
           for path in sys.argv[1:]:
               with open(path, 'rb') as f:
                   data = f.read()
@@ -198,7 +204,58 @@ jobs:
                       cur += size
                   if platform != 2:
                       raise SystemExit(f'{path}: expected iOS platform, got {platform}')
-          print('Mach-O iOS platforms verified')
+          with open(sys.argv[2], 'rb') as f:
+              cli = f.read()
+          if struct.unpack_from('<I', cli, 0)[0] != 0xfeedfacf:
+              raise SystemExit('CLI is not a thin 64-bit Mach-O')
+          ncmds = struct.unpack_from('<I', cli, 16)[0]
+          cur = 32
+          sections = {}
+          symtab = indirect = None
+          for _ in range(ncmds):
+              cmd, size = struct.unpack_from('<II', cli, cur)
+              if cmd in DYLIB_COMMANDS:
+                  name_off = struct.unpack_from('<I', cli, cur + 8)[0]
+                  name = cli[cur + name_off:cur + size].split(b'\0', 1)[0]
+                  if b'/Versions/' in name:
+                      raise SystemExit('unrewritten macOS framework path: ' + name.decode())
+                  if b'ApplicationServices.framework' in name and cmd != 0x80000018:
+                      raise SystemExit('ApplicationServices must be a weak dependency')
+              elif cmd == 0x19:
+                  nsects = struct.unpack_from('<I', cli, cur + 64)[0]
+                  for i in range(nsects):
+                      s = cur + 72 + i * 80
+                      sect = cli[s:s + 16].split(b'\0', 1)[0]
+                      seg = cli[s + 16:s + 32].split(b'\0', 1)[0]
+                      addr, sz = struct.unpack_from('<QQ', cli, s + 32)
+                      soff, align, reloff, nreloc, flags, res1, res2, res3 = struct.unpack_from('<IIIIIIII', cli, s + 48)
+                      sections[(seg, sect)] = (soff, sz, res1, res2)
+              elif cmd == 0x2:
+                  symtab = struct.unpack_from('<IIII', cli, cur + 8)
+              elif cmd == 0xb:
+                  indirect = struct.unpack_from('<II', cli, cur + 56)
+              cur += size
+          if symtab and indirect and (b'__TEXT', b'__stubs') in sections:
+              symoff, nsyms, stroff, strsize = symtab
+              indoff, nindirect = indirect
+              soff, ssize, res1, res2 = sections[(b'__TEXT', b'__stubs')]
+              stub_size = res2 or 12
+              for i in range(ssize // stub_size):
+                  si = struct.unpack_from('<I', cli, indoff + (res1 + i) * 4)[0]
+                  if si & 0xc0000000 or si >= nsyms:
+                      continue
+                  strx = struct.unpack_from('<I', cli, symoff + si * 16)[0]
+                  if strx >= strsize:
+                      continue
+                  end = cli.find(b'\0', stroff + strx)
+                  name = cli[stroff + strx:end]
+                  policy = STUB_POLICIES.get(name)
+                  if policy is None:
+                      continue
+                  got = cli[soff + i * stub_size:soff + i * stub_size + len(policy)]
+                  if got != policy:
+                      raise SystemExit('missing macOS-only stub patch: ' + name.decode())
+          print('Mach-O iOS platforms, framework paths and compatibility stubs verified')
           PY
           python3 luros/patch_executable_path.py "$cli" --verify
           for binary in "$launcher" "$cli"; do
